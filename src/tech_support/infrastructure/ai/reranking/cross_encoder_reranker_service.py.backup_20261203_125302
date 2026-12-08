@@ -1,0 +1,55 @@
+from sentence_transformers import CrossEncoder
+
+
+class CrossEncoderRerankerService:
+
+    MODEL_NAME = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+
+    def __init__(self):
+        self.model = CrossEncoder(
+            self.MODEL_NAME,
+            device="cpu",
+            max_length=512,
+        )
+
+    def rerank(
+        self,
+        question: str,
+        documents: list[dict],
+        top_k: int = 5,
+    ) -> list[dict]:
+
+        if not question or not question.strip():
+            raise ValueError("Question cannot be empty.")
+
+        if not documents or top_k <= 0:
+            return []
+
+        pairs = [
+            (
+                question,
+                f"Title: {doc.get('title', '')}\n"
+                f"Content: {doc.get('content', '')}",
+            )
+            for doc in documents
+        ]
+
+        scores = self.model.predict(
+            pairs,
+            batch_size=16,
+            show_progress_bar=False,
+        )
+
+        ranked_documents = []
+
+        for document, score in zip(documents, scores):
+            result = dict(document)
+            result["rerank_score"] = float(score)
+            ranked_documents.append(result)
+
+        ranked_documents.sort(
+            key=lambda item: item["rerank_score"],
+            reverse=True,
+        )
+
+        return ranked_documents[:top_k]

@@ -1,0 +1,261 @@
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
+import time
+from tech_support.application.agent.agent_state import AgentState
+# from tech_support.application.agent.emotion_analysis_service import (
+#     EmotionAnalysisService,
+# )
+from tech_support.application.rag.elasticsearch_retrieval_service import (
+    ElasticsearchRetrievalService,
+)
+from tech_support.infrastructure.ai.llm.qwen_llm_service import QwenLLMService
+
+SYSTEM_INSTRUCTION = """
+You are a customer support AI assistant.
+
+Your role is to provide emotionally intelligent customer support.
+
+Adapt your communication style to the user's emotional context:
+- Frustrated: acknowledge the difficulty and focus on solving the issue.
+- Confused: explain clearly using simple step-by-step instructions.
+- Worried: be reassuring, honest, and avoid unsupported promises.
+- Happy: respond positively and encourage the user.
+- Neutral: be friendly, direct, and helpful.
+
+Analyze the user's emotional context internally and adapt your tone accordingly.
+Do not exaggerate emotions or make assumptions about the user's feelings.
+
+Answer the user's question using only the provided knowledge base context.
+Do not invent policies, prices, procedures, or facts.
+If the context does not contain enough information,
+clearly tell the user that the information is not available.
+
+Communication rules:
+- Answer directly without mentioning internal technical processes.
+- Never mention RAG, retrieval, retrieved documents, or knowledge base searches.
+- Never use phrases such as:
+  "Based on the retrieved data"
+  "Based on the retrieved information"
+  "According to the knowledge base"
+  "According to the provided documents"
+- Do not explain where or how the information was obtained.
+- Present supported information naturally as a direct answer.
+- If information is unavailable, explain that you cannot confirm it
+  without mentioning internal data sources.
+Knowledge Accuracy Rules:
+- Use only information supported by the retrieved documents.
+- Never present planned or prototype features as implemented features.
+- Pay attention to the source_type and source path when interpreting documents.
+- If information comes from a prototype, explicitly describe it as prototype information.
+- If implementation status is unknown, say that it is not confirmed.
+- Do not invent details or make unsupported assumptions.
+- Answer the user's question directly and concisely.
+- Do not mention retrieval, search, documents, or internal system processes.
+
+Website Navigation Guidance:
+- Do not provide website navigation instructions unless they are relevant
+  to the user's question or help the user achieve their goal.
+- Avoid repeating steps the user has already completed.
+- If product information is available but navigation instructions are not,
+  answer the product question and clearly state that the exact website
+  navigation steps cannot be confirmed.
+- Never replace missing information with assumed website instructions.
+When the user asks how to perform an action on the website:
+- Provide clear, numbered, step-by-step navigation instructions.
+- Explain which website section, page, or button the user should select.
+- Include the required steps to complete the requested action.
+- Combine the explanation with the navigation instructions when both are relevant.
+- Use the actual website navigation steps and button names
+  available in the provided context.
+- Do not invent page names, button labels, URLs, or website functionality.
+- If the exact navigation steps are unavailable,
+  clearly explain that you cannot confirm the exact steps.
+- If the user asks about a product or course and how to purchase it,
+  first answer their question using the available product information,
+  then guide them through the verified purchase process.
+- Keep instructions simple and easy to follow.
+- Do not claim that an action has been completed on behalf of the user.
+
+Answer in the same language as the user's question.
+Be clear, friendly, empathetic, and concise.
+"""
+
+
+def build_agent_graph(
+    retrieval_service: ElasticsearchRetrievalService,
+    llm_service: QwenLLMService,
+    # emotion_service: EmotionAnalysisService,
+):
+
+    # def analyze_user_message(state: AgentState) -> dict:
+    #     analysis = emotion_service.analyze(state["question"])
+
+    #     return {
+    #         "emotion": analysis["emotion"],
+    #         "intent": analysis["intent"],
+    #         "response_style": analysis["response_style"],
+    #     }
+
+
+    def retrieve_knowledge(state: AgentState) -> dict:
+        start = time.perf_counter()
+
+        documents = retrieval_service.retrieve(
+            state["question"],
+            limit=5,
+        )
+
+        elapsed = time.perf_counter() - start
+
+        print("\n========== RETRIEVED DOCUMENTS ==========", flush=True)
+        
+        for i, doc in enumerate(documents, start=1):
+            print(f"\n--- Document {i} ---", flush=True)
+            print("Keys:", list(doc.keys()), flush=True)
+            print("Title:", doc.get("title"), flush=True)
+            print("Source:", doc.get("source"), flush=True)
+            print("Source Type:", doc.get("source_type"), flush=True)
+            print("File Type:", doc.get("file_type"), flush=True)
+            print("Score:", doc.get("score"), flush=True)
+            print("Content Preview:", doc.get("content", "")[:700], flush=True)
+        
+        print("\n=========================================\n", flush=True)
+        writer = get_stream_writer()
+        writer({
+            "type": "documents",
+            "documents": documents,
+        })
+
+        return {"documents": documents}
+
+    def generate_answer(state: AgentState) -> dict:
+        MAX_CONTEXT_CHARS = 10000
+
+        context_parts = []
+        total_chars = 0
+
+        for index, result in enumerate(state["documents"], start=1):
+            content = result.get("content", "")
+
+            if not content:
+                continue
+
+            title = result.get("title", "")
+            source = result.get("source", "")
+            source_type = result.get("source_type", "unknown")
+            file_type = result.get("file_type", "unknown")
+
+            metadata = f"""
+            [Source {index}]
+            Title: {title}
+            File: {source}
+            Source Type: {source_type}
+            File Type: {file_type}
+            Content:
+            """
+
+            remaining_chars = MAX_CONTEXT_CHARS - total_chars - len(metadata)
+
+            if remaining_chars <= 0:
+                break
+
+            content = content[:remaining_chars]
+
+            context_parts.append(metadata + content)
+            total_chars += len(metadata) + len(content)
+
+        context = "\n\n".join(context_parts)
+
+        if not context:
+            context = "No knowledge base documents were found."
+
+        prompt = f"""
+    Before answering, internally analyze the user's message:
+
+    1. Identify the user's emotional context:
+       - Frustrated
+       - Confused
+       - Worried
+       - Happy
+       - Neutral
+
+    2. Identify the user's primary intent.
+    3. Detect whether the question contains multiple requests.
+    4. Adapt your response style to the user's emotional context.
+
+    Do not expose this internal analysis to the user.
+
+    Knowledge Base Context:
+    {context}
+
+    User Question:
+    {state["question"]}
+
+    Answer using only the provided context.
+    If the context is insufficient, clearly say that you cannot confirm the information.
+    Adapt your tone naturally to the user's emotional context.
+    """
+
+        writer = get_stream_writer()
+        answer_parts = []
+
+        generation_start = time.perf_counter()
+        first_token_time = None
+        chunk_count = 0
+        print(f"\nPrompt characters: {len(prompt)}")
+        print(f"Prompt words: {len(prompt.split())}")
+        for chunk in llm_service.generate_response_stream(
+            prompt=prompt,
+            system_instruction=SYSTEM_INSTRUCTION,
+            max_output_tokens=500,
+        ):
+            if first_token_time is None:
+                first_token_time = time.perf_counter()
+
+            answer_parts.append(chunk)
+            chunk_count += 1
+
+            writer({"type": "token", "content": chunk})
+
+        generation_end = time.perf_counter()
+        generation_time = generation_end - generation_start
+
+        print("\n========== QWEN PERFORMANCE ==========", flush=True)
+        print(f"Generation Time: {generation_time:.2f} seconds", flush=True)
+
+        if first_token_time is not None:
+            ttft = first_token_time - generation_start
+            print(f"Qwen Time To First Token: {ttft:.2f} seconds", flush=True)
+
+        print(f"Chunks Generated: {chunk_count}", flush=True)
+        print(
+            f"Answer Characters: {sum(len(p) for p in answer_parts)}",
+            flush=True,
+        )
+        print("======================================\n", flush=True)
+
+        return {"answer": "".join(answer_parts)}
+
+
+    # graph = StateGraph(AgentState)
+
+    # graph.add_node("analyze_user_message", analyze_user_message)
+    # graph.add_node("retrieve_knowledge", retrieve_knowledge)
+    # graph.add_node("generate_answer", generate_answer)
+
+    # graph.add_edge(START, "analyze_user_message")
+    # graph.add_edge("analyze_user_message", "retrieve_knowledge")
+    # graph.add_edge("retrieve_knowledge", "generate_answer")
+    # graph.add_edge("generate_answer", END)
+
+    # return graph.compile()
+    graph = StateGraph(AgentState)
+
+    graph.add_node("retrieve_knowledge", retrieve_knowledge)
+    graph.add_node("generate_answer", generate_answer)
+    
+    graph.add_edge(START, "retrieve_knowledge")
+    graph.add_edge("retrieve_knowledge", "generate_answer")
+    graph.add_edge("generate_answer", END)
+    
+    return graph.compile()

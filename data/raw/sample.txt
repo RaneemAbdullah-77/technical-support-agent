@@ -1,0 +1,8 @@
+
+    Technical Support AI Agent
+
+    This project uses FastAPI, PostgreSQL, pgvector,
+    Sentence Transformers and LangGraph.
+
+    The system supports Retrieval Augmented Generation.
+    

@@ -1,0 +1,39 @@
+from tech_support.infrastructure.ai.embeddings.sentence_transformer_service import (
+    SentenceTransformerService,
+)
+from tech_support.infrastructure.database.repositories.elasticsearch_knowledge_repository import (
+    ElasticsearchKnowledgeRepository,
+)
+
+
+class ElasticsearchRetrievalService:
+
+    def __init__(
+        self,
+        embedding_service: SentenceTransformerService,
+        search_repository: ElasticsearchKnowledgeRepository,
+    ):
+        self.embedding_service = embedding_service
+        self.search_repository = search_repository
+
+    def retrieve(
+        self,
+        question: str,
+        limit: int = 5,
+    ) -> list[dict]:
+
+        if not question or not question.strip():
+            raise ValueError("Question cannot be empty.")
+
+        if limit <= 0:
+            raise ValueError("Limit must be greater than zero.")
+
+        query_embedding = self.embedding_service.embed_text(question.strip())
+
+        results = self.search_repository.search_hybrid(
+            question=question.strip(),
+            query_embedding=query_embedding,
+            limit=limit,
+        )
+
+        return results
